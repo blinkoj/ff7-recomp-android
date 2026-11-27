@@ -129,6 +129,17 @@ jobs:
             echo "New signing key made: download the signing-key artifact to keep it"
           fi
 
+      - name: Fetch pinned toolkit commits that are no longer on a branch
+        run: |
+          mkdir -p external
+          grep -oE "name = '[^']+'; +url = '[^']+'; +rev = '[0-9a-f]{40}'" tools/setup.ps1 |
+          sed -E "s/name = '([^']+)'; +url = '([^']+)'; +rev = '([0-9a-f]{40})'/\1 \2 \3/" |
+          while read -r name url rev; do
+            [ -d "external/$name" ] || git clone -q "$url" "external/$name"
+            git -C "external/$name" fetch -q origin "$rev"
+            echo "$name: $(git -C "external/$name" cat-file -t "$rev") $rev"
+          done
+
       - name: Build (the first run takes a long time)
         run: |
           set +e
