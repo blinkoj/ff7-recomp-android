@@ -129,6 +129,21 @@ jobs:
             echo "New signing key made: download the signing-key artifact to keep it"
           fi
 
+      - name: Build machine fix (FFmpeg paths outside C:/Users)
+        run: |
+          python - <<'PYEOF'
+          p = 'tools/build_ffmpeg_android.sh'
+          s = open(p, encoding='utf-8', newline='').read()
+          nl = '\r\n' if '\r\n' in s else '\n'
+          anchor = "Makefile ffbuild/config.mak" + nl
+          extra = 'sed -i "s|$(cygpath -u "$ROOT")|$(cygpath -m "$ROOT")|g" Makefile ffbuild/config.mak' + nl
+          if extra not in s:
+              assert s.count(anchor) == 1, 'anchor not found'
+              s = s.replace(anchor, anchor + extra)
+              open(p, 'w', encoding='utf-8', newline='').write(s)
+          print('ok')
+          PYEOF
+
       - name: Fetch pinned toolkit commits that are no longer on a branch
         run: |
           mkdir -p external
