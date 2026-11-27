@@ -1,0 +1,147 @@
+# Builds FF7Recomp with R3 as the hotkey: R3+L1 save state, R3+R1 load state,
+# R3+Left/Right change slot, R3+Up/Down change speed (0.25x, 0.5x, 1x, 2x, 3x).
+# Run it from the Actions tab: "Build APK (R3 controls)" > Run workflow.
+name: Build APK (R3 controls)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply the R3 controls change
+        run: |
+          python - <<'PYEOF'
+          import sys
+
+          def edit(path, old, new):
+              with open(path, encoding='utf-8', newline='') as f:
+                  s = f.read()
+              if '\r\n' in s:
+                  old = old.replace('\n', '\r\n')
+                  new = new.replace('\n', '\r\n')
+              if new in s:
+                  print('already changed:', path)
+                  return
+              if s.count(old) != 1:
+                  sys.exit('could not find the text to change in ' + path + ':\n' + old)
+              with open(path, 'w', encoding='utf-8', newline='') as f:
+                  f.write(s.replace(old, new))
+              print('changed:', path)
+
+          # Save states: R3 (0x0080) instead of Select (0x0020) as the hotkey
+          edit('src/host/ff7_savestate.c',
+               '    if (!(b & 0x0020)) return;\n    slots_init();',
+               '    if (!(b & 0x0080)) return;\n    slots_init();')
+
+          # Hide R3 + L1 / R1 / D-pad from the game (was Select + L1 / R1 / Left / Right)
+          edit('src/android/ff7_android_main.cpp',
+               'if ((out->buttons & 0x0020) && (out->buttons & 0x030C)) out->buttons &= (unsigned short)~0x032C;',
+               'if ((out->buttons & 0x0080) && (out->buttons & 0x030F)) out->buttons &= (unsigned short)~0x038F;')
+
+          # Speed: R3 + Up / Down steps through 0.25x, 0.5x, 1x, 2x, 3x
+          edit('src/ffnx_port/boosters.cpp',
+               '#include <cstdio>\n',
+               '#include <cmath>\n#include <cstdio>\n')
+          edit('src/ffnx_port/boosters.cpp',
+               'void ff7_rumble_frame(int mode);\n}',
+               'void ff7_rumble_frame(int mode);\nint ff7_platform_pad_buttons(void);\n}')
+          edit('src/ffnx_port/boosters.cpp',
+               '    ff7_rumble_frame(mode);\n',
+               '    ff7_rumble_frame(mode);\n'
+               '\n'
+               '    // R3+Up / R3+Down: one step faster / slower along 0.25x, 0.5x, 1x, 2x, 3x\n'
+               '    {\n'
+               '        static int prev;\n'
+               '        const int b = ff7_platform_pad_buttons();\n'
+               '        const int pressed = b & ~prev;\n'
+               '        prev = b;\n'
+               '        if ((b & 0x0080) && (pressed & 0x0003)) {\n'
+               '            static const double steps[] = { 0.25, 0.5, 1.0, 2.0, 3.0 };\n'
+               '            const int n = (int)(sizeof steps / sizeof steps[0]);\n'
+               '            const double now = gamehacks.getCurrentSpeedhack();\n'
+               '            int i = 0;\n'
+               '            for (int k = 1; k < n; k++)\n'
+               '                if (std::abs(steps[k] - now) < std::abs(steps[i] - now)) i = k;\n'
+               '            i += (pressed & 0x0001) ? 1 : -1;\n'
+               '            if (i < 0) i = 0;\n'
+               '            if (i >= n) i = n - 1;\n'
+               '            if (steps[i] != now) gamehacks.companionSetSpeed(steps[i]);\n'
+               '        }\n'
+               '    }\n')
+
+          # Launcher help text
+          edit('android/app/src/main/java/com/ff7recomp/LauncherActivity.java',
+               'Select+L1 / Select+R1 save and load the game\'s whole state, "\n'
+               '                + "Select+Left / Right change the slot. Hold',
+               'R3+L1 / R3+R1 save and load the game\'s whole state, "\n'
+               '                + "R3+Left / Right change the slot, R3+Up / Down change the speed. Hold')
+          edit('android/app/src/main/java/com/ff7recomp/LauncherActivity.java',
+               'In game: Select+L1 saves to the current slot, Select+R1 loads it, Select+Left / Right "',
+               'In game: R3+L1 saves to the current slot, R3+R1 loads it, R3+Left / Right "')
+          PYEOF
+          git diff --stat
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Make sure the py command exists (the build scripts use it)
+        run: |
+          if ! command -v py >/dev/null; then
+            mkdir -p "$HOME/pyshim"
+            printf '#!/bin/sh\nexec python "$@"\n' > "$HOME/pyshim/py"
+            chmod +x "$HOME/pyshim/py"
+            cygpath -w "$HOME/pyshim" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Android NDK 28.2 and CMake 3.30.5
+        shell: cmd
+        run: call "%ANDROID_HOME%\cmdline-tools\latest\bin\sdkmanager.bat" --install "ndk;28.2.13676358" "cmake;3.30.5"
+
+      - name: Signing key (the same every build once saved as the APK_KEYSTORE secret)
+        env:
+          KS: ${{ secrets.APK_KEYSTORE }}
+        run: |
+          mkdir -p "$HOME/.android"
+          echo "ANDROID_USER_HOME=$(cygpath -w "$HOME/.android")" >> "$GITHUB_ENV"
+          if [ -n "$KS" ]; then
+            printf '%s' "$KS" | tr -d ' \r\n' | base64 -d > "$HOME/.android/debug.keystore"
+            echo "Using the saved signing key"
+          else
+            keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            mkdir -p keyout
+            base64 -w0 "$HOME/.android/debug.keystore" > keyout/APK_KEYSTORE.txt
+            echo "New signing key made: download the signing-key artifact to keep it"
+          fi
+
+      - name: Build (the first run takes a long time)
+        run: bash tools/build_all.sh
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ff7recomp-r3-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload the new signing key
+        if: hashFiles('keyout/APK_KEYSTORE.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-key
+          path: keyout/APK_KEYSTORE.txt
+          
